@@ -1,0 +1,30 @@
+[package]
+name = "flac-to-mp3"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+# rfd 0.18 needs it
+rust-version = "1.92"
+
+[dependencies]
+eframe = "0.32"
+id3 = "1"
+metaflac = "0.2"
+# includes the source of LAME, and builds it
+mp3lame-encoder = "0.3"
+pollster = "1"
+rfd = "0.18"
+# id3v2 is for FLAC files that start with an MP3 tag, which some old programs added
+symphonia = { version = "0.6", default-features = false, features = ["flac", "id3v2"] }
+
+[target.'cfg(windows)'.dependencies]
+# keeps the computer awake during a conversion
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
+
+[build-dependencies]
+# puts the icon in the Windows .exe
+winresource = "0.1"
+
+# decoding and encoding are too slow to test without this
+[profile.dev.package."*"]
+opt-level = 2
