@@ -1,11 +1,18 @@
 //! Finds the FLAC files in what was dropped or picked, including all the folders inside a folder.
 
+use crate::cue::{self, Album, Sheets};
+
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Found {
     pub flacs: Vec<PathBuf>,
+    /// For each FLAC, its tracks if it holds a whole album.
+    pub albums: Vec<Option<Arc<Album>>>,
+    /// Cue sheets that could not be used, and why.
+    pub problems: Vec<String>,
     /// Files that were given by name but aren't FLAC.
     pub ignored: usize,
     /// Folders, or entries in one, that could not be read.
@@ -14,15 +21,36 @@ pub struct Found {
 
 pub fn find(paths: Vec<PathBuf>) -> Found {
     let mut found = Found::default();
+    let mut sheets = Vec::new();
     for path in paths {
         if path.is_dir() {
             walk(path, &mut found);
         } else if is_flac_name(&path) {
             found.flacs.push(path);
+        } else if cue::has_extension(&path, "cue") {
+            sheets.push(path);
         } else {
             found.ignored += 1;
         }
     }
+
+    // a sheet stands for the FLACs beside it
+    for sheet in sheets {
+        let before = found.flacs.len();
+        let folder = sheet.parent().unwrap_or(Path::new("")).to_path_buf();
+        if let Ok(entries) = fs::read_dir(folder) {
+            let flacs = entries.flatten().map(|entry| entry.path()).filter(|path| is_flac_name(path));
+            found.flacs.extend(flacs.filter(|flac| Sheets::only(&sheet).album(flac).is_some()));
+        }
+        if found.flacs.len() == before {
+            let name = sheet.file_name().unwrap_or_default().to_string_lossy();
+            found.problems.push(format!("{name}: it doesn't fit a FLAC in its folder"));
+        }
+    }
+
+    let mut sheets = Sheets::default();
+    found.albums = found.flacs.iter().map(|flac| sheets.album(flac)).collect();
+    found.problems.extend(sheets.problems());
     found
 }
 
@@ -65,12 +93,7 @@ fn walk(folder: PathBuf, found: &mut Found) {
 }
 
 fn is_flac_name(path: &Path) -> bool {
-    // macOS keeps extra data in files such as "._song.flac" on USB sticks and network drives.
-    // they hold no audio
-    let is_mac_data =
-        path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("._"));
-
-    !is_mac_data && path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("flac"))
+    cue::has_extension(path, "flac")
 }
 
 fn sort_name(path: &Path) -> String {

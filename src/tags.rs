@@ -1,4 +1,6 @@
 /// copies the names, the other tags and the pictures of a FLAC to an MP3 tag.
+use crate::cue::{Album, Track};
+
 use id3::frame::{Comment, ExtendedText, Lyrics, Picture, PictureType};
 use id3::{Tag, TagLike};
 
@@ -34,10 +36,79 @@ const TEXTS: [(&str, &str); 22] = [
 const FLAC_ONLY: [&str; 4] =
     ["ENCODER", "ENCODER SETTINGS", "ENCODING", "WAVEFORMATEXTENSIBLE_CHANNEL_MASK"];
 
+// the tags of a FLAC, by their name in capitals
+type Values = BTreeMap<String, Vec<String>>;
+
 /// The result is for version 2.3, because older players don't know 2.4.
 pub fn to_id3(flac: &metaflac::Tag) -> Tag {
+    make(read(flac), flac)
+}
+
+/// For one track of a FLAC that holds a whole album.
+///
+/// The tags of the FLAC say more about the album, because people correct those. Only the cue sheet
+/// knows the tracks.
+pub fn track_to_id3(flac: &metaflac::Tag, album: &Album, track: &Track) -> Tag {
+    let mut values = read(flac);
+    values.retain(|name, _| !is_about_one_track(name));
+
+    let album_artist = ["ALBUMARTIST", "ALBUM ARTIST", "ARTIST"]
+        .iter()
+        .find_map(|name| values.get(*name))
+        .map_or_else(|| album.artist.clone(), |texts| texts.join("; "));
+    let artist = if track.artist.is_empty() { &album_artist } else { &track.artist };
+
+    let mut set = |name: &str, text: &str, replace: bool| {
+        if !text.is_empty() && (replace || !values.contains_key(name)) {
+            values.insert(name.to_string(), vec![text.to_string()]);
+        }
+    };
+    set("TITLE", &track.name(), true);
+    set("ARTIST", artist, true);
+    set("COMPOSER", &track.composer, true);
+    set("ISRC", &track.isrc, true);
+    set("TRACKNUMBER", &track.number.to_string(), true);
+    set("TRACKTOTAL", &album.total.to_string(), true);
+    set("ALBUM", &album.title, false);
+    set("ALBUMARTIST", &album_artist, false);
+    set("DATE", &album.date, false);
+    set("GENRE", &album.genre, false);
+    set("DISCNUMBER", &album.disc, false);
+    set("DISCTOTAL", &album.discs, false);
+
+    make(values, flac)
+}
+
+// true for tags that would be wrong on most tracks, if the FLAC of an album has them
+fn is_about_one_track(name: &str) -> bool {
+    [
+        "TITLE",
+        "SUBTITLE",
+        "TRACKNUMBER",
+        "TRACKTOTAL",
+        "TOTALTRACKS",
+        "ISRC",
+        "BPM",
+        "KEY",
+        "INITIALKEY",
+        "LYRICS",
+        "UNSYNCEDLYRICS",
+        "CUESHEET",
+        "LOG",
+        "MUSICBRAINZ_TRACKID",
+        "MUSICBRAINZ_RELEASETRACKID",
+        "ACOUSTID_ID",
+        "ACOUSTID_FINGERPRINT",
+    ]
+    .contains(&name)
+        // foobar2000 stores the tags of each track under names like CUE_TRACK01_TITLE
+        || name.starts_with("CUE_TRACK")
+        || name.starts_with("REPLAYGAIN_TRACK")
+}
+
+fn read(flac: &metaflac::Tag) -> Values {
     // the case of the names doesn't matter in a FLAC
-    let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut values = Values::new();
     if let Some(comments) = flac.vorbis_comments() {
         for (name, texts) in &comments.comments {
             let texts = texts.iter().map(|text| text.trim()).filter(|text| !text.is_empty());
@@ -45,7 +116,10 @@ pub fn to_id3(flac: &metaflac::Tag) -> Tag {
         }
     }
     values.retain(|name, texts| !texts.is_empty() && !FLAC_ONLY.contains(&name.as_str()));
+    values
+}
 
+fn make(mut values: Values, flac: &metaflac::Tag) -> Tag {
     // version 2.3 has no standard way to store several values, such as two artists
     let mut take = |name: &str| values.remove(name).map(|texts| texts.join("; "));
     let mut tag = Tag::new();
@@ -172,6 +246,43 @@ mod tests {
         assert_eq!(tag.lyrics().next().unwrap().text, "La la");
         let others: Vec<_> = tag.extended_texts().map(|text| text.description.as_str()).collect();
         assert_eq!(others, ["REPLAYGAIN_TRACK_GAIN"]);
+    }
+
+    #[test]
+    fn a_track_gets_its_names_from_the_sheet_and_the_rest_from_the_flac() {
+        let track = Track { number: 2, title: "Two".into(), ..Default::default() };
+        let album = Album {
+            title: "Sheet".into(),
+            artist: "Band".into(),
+            date: "1998".into(),
+            total: 9,
+            ..Default::default()
+        };
+        let mut flac = metaflac::Tag::new();
+        flac.set_vorbis("title", vec!["Whole album"]);
+        flac.set_vorbis("ALBUM", vec!["Corrected"]);
+        flac.set_vorbis("CUESHEET", vec!["long"]);
+        flac.set_vorbis("REPLAYGAIN_TRACK_GAIN", vec!["-7 dB"]);
+        flac.set_vorbis("REPLAYGAIN_ALBUM_GAIN", vec!["-7 dB"]);
+
+        let tag = track_to_id3(&flac, &album, &track);
+        for (id, expected) in [
+            ("TIT2", "Two"),
+            ("TPE1", "Band"),
+            ("TPE2", "Band"),
+            ("TALB", "Corrected"),
+            ("TYER", "1998"),
+            ("TRCK", "2/9"),
+        ] {
+            assert_eq!(text(&tag, id).as_deref(), Some(expected), "{id}");
+        }
+        let others: Vec<_> = tag.extended_texts().map(|text| text.description.as_str()).collect();
+        assert_eq!(others, ["REPLAYGAIN_ALBUM_GAIN"]);
+
+        let guest = Track { artist: "Guest".into(), ..track };
+        let tag = track_to_id3(&flac, &album, &guest);
+        assert_eq!(text(&tag, "TPE1").as_deref(), Some("Guest"));
+        assert_eq!(text(&tag, "TPE2").as_deref(), Some("Band"));
     }
 
     #[test]

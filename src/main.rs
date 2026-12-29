@@ -4,21 +4,25 @@
 /// makes MP3 files of FLAC files, each in the folder of its FLAC.
 ///
 /// files and folders are dropped on the window or picked. Convert makes the MP3s at the chosen
-/// bitrate, and copies the tags and the album art.
+/// bitrate, and copies the tags and the album art. a FLAC of a whole album becomes one MP3 for each
+/// track, if there is a cue sheet that says where the tracks start.
 mod awake;
 mod batch;
 mod convert;
+mod cue;
 mod folders;
 mod tags;
 
 use batch::{FileEvent, Stopper};
-use convert::{BEST_BITRATE, BITRATES};
+use convert::{BEST_BITRATE, BITRATES, Source};
+use cue::Album;
 use folders::Found;
 
 use eframe::{egui, icon_data};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -93,6 +97,7 @@ enum Question {
 #[derive(Clone, Debug, PartialEq)]
 enum Status {
     Waiting,
+    Checking,
     Converting(f32),
     Done,
     // the MP3 was already there, and the user chose to keep it
@@ -100,8 +105,9 @@ enum Status {
     Failed(String),
 }
 
+// one MP3
 struct Row {
-    flac: PathBuf,
+    source: Source,
     status: Status,
 }
 
@@ -117,6 +123,11 @@ struct MyApp {
 
     // always starts at the best one, so an earlier choice can't lower the quality unnoticed
     kbps: u32,
+    // the FLACs, and their tracks if they hold a whole album
+    flacs: Vec<(PathBuf, Option<Arc<Album>>)>,
+    // make an MP3 of each track in an album
+    split: bool,
+    // follows from the two above
     rows: Vec<Row>,
 
     question: Option<Question>,
@@ -210,6 +221,8 @@ impl Default for MyApp {
             picking: false,
             task: None,
             kbps: BEST_BITRATE,
+            flacs: Vec::new(),
+            split: true,
             rows: Vec::new(),
             question: None,
             closing: false,
@@ -260,7 +273,7 @@ impl MyApp {
             Box::pin(dialog.set_title("Choose folders with FLAC files").pick_folders())
         } else {
             let dialog = dialog.set_title("Choose FLAC files");
-            Box::pin(dialog.add_filter("FLAC", &["flac", "FLAC"]).pick_files())
+            Box::pin(dialog.add_filter("FLAC and cue sheets", &["flac", "FLAC", "cue", "CUE"]).pick_files())
         };
 
         self.picking = true;
@@ -281,13 +294,14 @@ impl MyApp {
     }
 
     fn receive_found(&mut self, found: Found) {
-        let mut known: HashSet<PathBuf> = self.rows.iter().map(|row| row.flac.clone()).collect();
+        let mut known: HashSet<PathBuf> = self.flacs.iter().map(|(flac, _)| flac.clone()).collect();
         let nothing = found.flacs.is_empty();
-        for flac in found.flacs {
+        for (flac, album) in found.flacs.into_iter().zip(found.albums) {
             if known.insert(flac.clone()) {
-                self.rows.push(Row { flac, status: Status::Waiting });
+                self.flacs.push((flac, album));
             }
         }
+        self.make_rows();
 
         let mut notes = String::new();
         if found.ignored > 0 {
@@ -296,10 +310,44 @@ impl MyApp {
         if found.unreadable > 0 {
             notes += &format!(". Could not open {}", count(found.unreadable, "folder"));
         }
+        match found.problems.as_slice() {
+            [] => {}
+            [first] => notes += &format!(". Can't split with {first}"),
+            [first, rest @ ..] => {
+                notes += &format!(". Can't split with {first} (and {} more)", rest.len());
+            }
+        }
         if nothing {
             self.say_error(format!("Found no FLAC files{notes}"));
+        } else if !found.problems.is_empty() {
+            self.say_error(format!("{}{notes}", self.summary()));
         } else {
-            self.say(format!("{} in the list. Press Convert{notes}", count(self.rows.len(), "file")));
+            self.say(format!("{}. Press Convert{notes}", self.summary()));
+        }
+    }
+
+    fn summary(&self) -> String {
+        let files = count(self.flacs.len(), "FLAC file");
+        if self.rows.len() == self.flacs.len() {
+            format!("{files} in the list")
+        } else {
+            format!("{files} in the list, for {}", count(self.rows.len(), "MP3"))
+        }
+    }
+
+    fn make_rows(&mut self) {
+        self.rows.clear();
+        for (flac, album) in &self.flacs {
+            let tracks: Vec<_> = match album {
+                Some(album) if self.split => {
+                    (0..album.tracks.len()).map(|index| Some((album.clone(), index))).collect()
+                }
+                _ => vec![None],
+            };
+            self.rows.extend(tracks.into_iter().map(|track| Row {
+                source: Source { flac: flac.clone(), track },
+                status: Status::Waiting,
+            }));
         }
     }
 
@@ -308,7 +356,7 @@ impl MyApp {
     // ------------------------------------------
 
     fn request_convert(&mut self, ctx: &egui::Context) {
-        let existing = self.rows.iter().filter(|row| convert::mp3_path(&row.flac).exists()).count();
+        let existing = self.rows.iter().filter(|row| row.source.mp3_path().exists()).count();
         if existing > 0 {
             self.question = Some(Question::Replace(existing));
         } else {
@@ -321,15 +369,15 @@ impl MyApp {
         let mut targets = HashSet::new();
         let mut files = Vec::new();
         for (index, row) in self.rows.iter_mut().enumerate() {
-            let target = convert::mp3_path(&row.flac);
+            let target = row.source.mp3_path();
             row.status = if !replace && target.exists() {
                 Status::Skipped
             } else if targets.insert(target) {
-                files.push((index, row.flac.clone()));
+                files.push((index, row.source.clone()));
                 Status::Waiting
             } else {
-                // such as a.flac and a.FLAC on Linux
-                Status::Failed("another file in the list makes the same MP3".to_string())
+                // such as two discs in one folder that both have "01 - Intro"
+                Status::Failed("another row in the list makes an MP3 with the same name".to_string())
             };
         }
 
@@ -346,6 +394,7 @@ impl MyApp {
 
     fn receive_file(&mut self, index: usize, event: FileEvent) {
         self.rows[index].status = match event {
+            FileEvent::Checking => Status::Checking,
             FileEvent::Progress(part) => Status::Converting(part),
             FileEvent::Done => Status::Done,
             FileEvent::Failed(reason) => Status::Failed(reason),
@@ -371,8 +420,7 @@ impl MyApp {
         if failed > 0 {
             let start = if stopped { "Stopped: " } else { "" };
             self.say_error(format!(
-                "{start}{} failed, {message}. Point at Failed to see why",
-                count(failed, "file")
+                "{start}{failed} failed, {message}. Point at Failed to see why"
             ));
         } else if stopped {
             self.say(format!("Stopped: {message}"));
@@ -425,7 +473,7 @@ impl MyApp {
         let (title, detail, buttons): (_, _, &[&str]) = match &question {
             Question::Replace(files) => (
                 format!("Replace {}?", count(*files, "MP3")),
-                "These are already beside their FLAC files. Replacing can't be undone.",
+                "These are already in the folder of their FLAC. Replacing can't be undone.",
                 &["Cancel", "Skip them", "Replace"],
             ),
             Question::Close => (
@@ -499,7 +547,7 @@ impl MyApp {
                 button("Stop", true)
             } else {
                 button("Convert", idle && loaded)
-                    .on_hover_text("Make an MP3 beside each FLAC file. The FLAC files are kept")
+                    .on_hover_text("Make the MP3s beside the FLAC files. The FLAC files are kept")
             };
             let clear = button("Clear", idle && loaded)
                 .on_hover_text("Empty this list. No files are deleted");
@@ -518,6 +566,7 @@ impl MyApp {
                 }
             }
             if clear.clicked() {
+                self.flacs.clear();
                 self.rows.clear();
                 self.say(START_MESSAGE);
             }
@@ -530,7 +579,10 @@ impl MyApp {
                 }
                 Some(Task::Converting { .. }) => {
                     let busy = |row: &&Row| {
-                        matches!(row.status, Status::Waiting | Status::Converting(_))
+                        {
+                            let status = &row.status;
+                            matches!(status, Status::Waiting | Status::Checking | Status::Converting(_))
+                        }
                     };
                     let left = self.rows.iter().filter(busy).count();
                     format!("{left} left")
@@ -560,6 +612,17 @@ impl MyApp {
                     ui.selectable_value(&mut self.kbps, kbps, kbps.to_string()).on_hover_text(hint);
                 }
                 ui.label("kbps");
+
+                if self.flacs.iter().any(|(_, album)| album.is_some()) {
+                    ui.add_space(20.0);
+                    let tick = ui
+                        .checkbox(&mut self.split, "Split albums into tracks")
+                        .on_hover_text("Cut where the cue sheet says that each track starts");
+                    if tick.changed() {
+                        self.make_rows();
+                        self.say(format!("{}. Press Convert", self.summary()));
+                    }
+                }
             });
         });
     }
@@ -568,13 +631,13 @@ impl MyApp {
         let scroll_bar = ui.spacing().scroll.allocated_width();
         let rest = ui.available_width() - STATUS_WIDTH - 2.0 * COLUMN_SPACING - scroll_bar;
         let name_width = (rest * 0.55).max(100.0);
-        let folder_width = (rest - name_width).max(80.0);
+        let from_width = (rest - name_width).max(80.0);
 
         ui.spacing_mut().item_spacing = egui::vec2(COLUMN_SPACING, ROW_SPACING);
 
         ui.horizontal(|ui| {
             for (width, name) in
-                [(name_width, "File"), (folder_width, "Folder"), (STATUS_WIDTH, "Status")]
+                [(name_width, "File"), (from_width, "From"), (STATUS_WIDTH, "Status")]
             {
                 cell(ui, width, |ui| ui.strong(name));
             }
@@ -588,14 +651,22 @@ impl MyApp {
             |ui, range| {
                 for row in &self.rows[range] {
                     ui.horizontal(|ui| {
-                        let name = row.flac.file_name().unwrap_or_default().to_string_lossy();
-                        let folder = row.flac.parent().unwrap_or(Path::new("")).display();
+                        let flac = &row.source.flac;
+                        // A track shows the name it will get, and the FLAC it is cut from
+                        let (file, from) = match &row.source.track {
+                            None => (flac.clone(), flac.parent().unwrap_or(Path::new(""))),
+                            Some(_) => (row.source.mp3_path(), flac.as_path()),
+                        };
+                        let name = file.file_name().unwrap_or_default().to_string_lossy();
                         cell(ui, name_width, |ui| ui.add(egui::Label::new(name).truncate()));
-                        cell(ui, folder_width, |ui| {
-                            ui.add(egui::Label::new(folder.to_string()).truncate())
+                        cell(ui, from_width, |ui| {
+                            ui.add(egui::Label::new(from.display().to_string()).truncate())
                         });
                         cell(ui, STATUS_WIDTH, |ui| match &row.status {
                             Status::Waiting => ui.label(""),
+                            Status::Checking => ui
+                                .label("Checking")
+                                .on_hover_text("Looking for damage in the FLAC of the whole album"),
                             Status::Converting(part) => {
                                 ui.add(egui::ProgressBar::new(*part).show_percentage())
                             }
@@ -732,12 +803,93 @@ mod tests {
 
         app.request_convert(&ctx);
         wait(&mut app, &ctx);
-        assert!(app.message.starts_with("1 file failed, made 11 MP3s at 320 kbps"), "{}", app.message);
+        assert!(app.message.starts_with("1 failed, made 11 MP3s at 320 kbps"), "{}", app.message);
         for (index, row) in app.rows.iter().enumerate() {
             assert_eq!(matches!(row.status, Status::Failed(_)), index == 5);
-            assert_eq!(convert::mp3_path(&row.flac).exists(), index != 5);
+            assert_eq!(row.source.mp3_path().exists(), index != 5);
         }
         assert_eq!(folder.files().len(), 12 + 11);
+    }
+
+    const SHEET: &str = "PERFORMER \"Band\"\nTITLE \"Album\"\nFILE \"old name.wav\" WAVE\n\
+        TRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\n\
+        TRACK 02 AUDIO\nTITLE \"Two: Again\"\nINDEX 00 00:01:70\nINDEX 01 00:02:00\n\
+        TRACK 03 AUDIO\nTITLE \"Three\"\nINDEX 01 00:05:37\n";
+
+    #[test]
+    fn an_album_with_a_cue_sheet_becomes_one_mp3_for_each_track() {
+        let folder = TestFolder::new("app-album");
+        let ctx = egui::Context::default();
+        let flac = folder.tone("album.flac", 8.0, &[]);
+        let sheet = folder.add("sheet.cue", SHEET.as_bytes());
+
+        // the sheet alone is enough to find the FLAC
+        let mut app = MyApp::default();
+        app.search(&ctx, vec![sheet]);
+        wait(&mut app, &ctx);
+        assert_eq!(app.message, "1 FLAC file in the list, for 3 MP3s. Press Convert");
+
+        app.request_convert(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.message.starts_with("Finished: made 3 MP3s"), "{}", app.message);
+        let names = ["01 - One.mp3", "02 - Two- Again.mp3", "03 - Three.mp3"];
+        assert_eq!(folder.files()[..3], names);
+        let lengths = names.map(|name| convert::tests::samples(&folder.0.join(name)).len() / 2);
+        assert_eq!(lengths, [2 * 44_100, (3 * 75 + 37) * 588, 8 * 44_100 - (5 * 75 + 37) * 588]);
+
+        // without the tick it is one MP3 again
+        app.split = false;
+        app.make_rows();
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].source.mp3_path(), flac.with_extension("mp3"));
+    }
+
+    #[test]
+    fn a_damaged_album_gives_no_tracks() {
+        let folder = TestFolder::new("app-damaged");
+        let ctx = egui::Context::default();
+        let flac = folder.tone("album.flac", 8.0, &[]);
+        folder.add("album.cue", SHEET.as_bytes());
+        let mut bytes = std::fs::read(&flac).unwrap();
+        // in the last track
+        let place = bytes.len() * 9 / 10;
+        bytes[place..place + 50].fill(0x55);
+        std::fs::write(&flac, bytes).unwrap();
+
+        let mut app = open(&folder, &ctx);
+        app.request_convert(&ctx);
+        wait(&mut app, &ctx);
+        assert!(app.message.starts_with("3 failed, made 0 MP3s"), "{}", app.message);
+        assert_eq!(folder.files(), ["album.cue", "album.flac"]);
+    }
+
+    #[test]
+    fn a_sheet_that_does_not_fit_is_reported_and_not_used() {
+        let folder = TestFolder::new("app-misfit");
+        let ctx = egui::Context::default();
+        folder.tone("album.flac", 4.0, &[]);
+        folder.add("album.cue", SHEET.as_bytes());
+        let app = open(&folder, &ctx);
+        assert_eq!(app.rows.len(), 1);
+        assert!(app.message_is_error);
+        assert!(app.message.contains("after the end of the FLAC"), "{}", app.message);
+    }
+
+    #[test]
+    fn an_album_that_is_already_split_stays_as_it_is() {
+        let folder = TestFolder::new("app-split");
+        let ctx = egui::Context::default();
+        let mut sheet = String::new();
+        for number in 1..=3 {
+            folder.tone(&format!("{number}.flac"), 1.0, &[]);
+            sheet += &format!(
+                "FILE \"{number}.wav\" WAVE\nTRACK 0{number} AUDIO\nINDEX 01 00:00:00\n"
+            );
+        }
+        folder.add("album.cue", sheet.as_bytes());
+        let app = open(&folder, &ctx);
+        assert_eq!(app.message, "3 FLAC files in the list. Press Convert");
+        assert!(app.rows.iter().all(|row| row.source.track.is_none()));
     }
 
     #[test]

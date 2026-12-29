@@ -1,4 +1,6 @@
-/// makes an MP3 of one FLAC, in the same folder. the FLAC is only read, never changed.
+/// makes an MP3 of one FLAC, or of one track in it, in the same folder. the FLAC is only read, never
+/// changed.
+use crate::cue::{Album, SECTORS_PER_SECOND};
 use crate::tags;
 
 use id3::Version;
@@ -6,7 +8,7 @@ use mp3lame_encoder::{
     Bitrate, BuildError, Builder, Encoder, FlushGap, InterleavedPcm, Mode, MonoPcm, Quality,
 };
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
-use symphonia::core::formats::{FormatReader, TrackType, probe::Hint};
+use symphonia::core::formats::{FormatReader, SeekMode, SeekTo, TrackType, probe::Hint};
 use symphonia::core::io::MediaSourceStream;
 
 use std::error::Error;
@@ -15,6 +17,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -38,26 +41,53 @@ impl fmt::Display for Stopped {
 
 impl Error for Stopped {}
 
-/// `song.flac` becomes `song.mp3` in the same folder.
-pub fn mp3_path(flac: &Path) -> PathBuf {
-    flac.with_extension("mp3")
+/// The MP3 to make.
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub flac: PathBuf,
+    /// The album and the position in its list, if the MP3 is one track of the FLAC.
+    pub track: Option<(Arc<Album>, usize)>,
+}
+
+impl Source {
+    /// `song.flac` becomes `song.mp3` in the same folder. A track becomes `01 - Title.mp3` there.
+    pub fn mp3_path(&self) -> PathBuf {
+        match &self.track {
+            None => self.flac.with_extension("mp3"),
+            Some((album, index)) => self.flac.with_file_name(album.tracks[*index].file_name()),
+        }
+    }
 }
 
 /// `progress` gets the finished part, from 0 to 1.
 ///
 /// The MP3 only appears once it is complete. After a failure, an MP3 that was there is unchanged.
+///
+/// For a track, call `check` on the FLAC first.
 pub fn convert(
-    flac: &Path,
+    source: &Source,
     kbps: u32,
     replace: bool,
     stop: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
-    let target = mp3_path(flac);
-    let mut sound = Flac::open(flac)?;
-    let tag = tags::to_id3(&metaflac::Tag::read_from_path(flac)?);
+    let target = source.mp3_path();
+    let mut sound = Flac::open(&source.flac)?;
+    let tag = metaflac::Tag::read_from_path(&source.flac)?;
+    let tag = match &source.track {
+        None => tags::to_id3(&tag),
+        Some((album, index)) => {
+            let start = |index: usize| {
+                let track = album.tracks.get(index)?;
+                Some(track.start * u64::from(sound.rate) / SECTORS_PER_SECOND)
+            };
+            let (from, to) = (start(*index).unwrap_or(0), start(index + 1));
+            sound.select(from, to)?;
+            tags::track_to_id3(&tag, album, &album.tracks[*index])
+        }
+    };
 
-    let temp = TempFile::beside(flac)?;
+    let temp = TempFile::beside(&source.flac)?;
     let mut file = BufWriter::new(File::create_new(&temp.0)?);
     if tag.frames().next().is_some() {
         tag.write_to(&mut file, Version::Id3v23)?;
@@ -70,9 +100,7 @@ pub fn convert(
             return Err(Stopped.into());
         }
         mp3.write(&samples)?;
-        if let Some(total) = sound.total {
-            progress(sound.done as f32 / total as f32);
-        }
+        progress(sound.part());
     }
     sound.check()?;
     mp3.finish()?;
@@ -84,6 +112,19 @@ pub fn convert(
     Ok(std::fs::rename(&temp.0, &target)?)
 }
 
+/// Reads a whole FLAC to see if it is damaged. Its checksum is for all of the sound, so one track
+/// can't be checked by itself.
+pub fn check(flac: &Path, stop: &AtomicBool) -> Result<()> {
+    let mut sound = Flac::open(flac)?;
+    let mut samples = Vec::new();
+    while sound.read(&mut samples)? {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Stopped.into());
+        }
+    }
+    sound.check()
+}
+
 // ------------------------------------------
 // FLAC
 // ------------------------------------------
@@ -93,9 +134,12 @@ struct Flac {
     decoder: Box<dyn AudioDecoder>,
     rate: u32,
     channels: usize,
-    // samples in each channel. None if the file doesn't say
-    total: Option<u64>,
-    done: u64,
+    // these count the samples in each channel. the end is None if the file doesn't say
+    start: u64,
+    end: Option<u64>,
+    position: u64,
+    // the checksum can only be compared after reading everything
+    whole: bool,
 }
 
 impl Flac {
@@ -122,35 +166,78 @@ impl Flac {
         // compares the sound with the checksum in the file
         let options = AudioDecoderOptions::default().verify(true);
         let decoder = symphonia::default::get_codecs().make_audio_decoder(details, &options)?;
-        let total = track.num_frames;
+        let end = track.num_frames;
 
-        Ok(Self { reader, decoder, rate, channels, total, done: 0 })
+        Ok(Self { reader, decoder, rate, channels, start: 0, end, position: 0, whole: true })
+    }
+
+    /// Reads only this part. Without `to`, it lasts until the end.
+    fn select(&mut self, from: u64, to: Option<u64>) -> Result<()> {
+        if from > 0 {
+            let place = SeekTo::Timestamp { ts: from.try_into()?, track_id: 0 };
+            let found = self
+                .reader
+                .seek(SeekMode::Accurate, place)
+                .map_err(|error| format!("could not find the start of the track ({error})"))?;
+            self.decoder.reset();
+            // the block that holds the start. `read` drops what comes before it
+            self.position = u64::try_from(found.actual_ts.get())?;
+            if self.position > from {
+                return Err("could not find the start of the track".into());
+            }
+        }
+        self.start = from;
+        self.end = to.or(self.end);
+        self.whole = false;
+        Ok(())
+    }
+
+    /// From 0 to 1.
+    fn part(&self) -> f32 {
+        let Some(end) = self.end else {
+            return 0.0;
+        };
+        self.position.saturating_sub(self.start) as f32 / (end - self.start).max(1) as f32
     }
 
     /// Gets the next part, with the channels in turn. Returns false at the end.
     fn read(&mut self, samples: &mut Vec<f32>) -> Result<bool> {
         let damaged = |error| format!("the FLAC is damaged ({error})");
 
+        if !self.whole && self.end == Some(self.position) {
+            return Ok(false);
+        }
         let Some(packet) = self.reader.next_packet().map_err(damaged)? else {
             return Ok(false);
         };
         let sound = self.decoder.decode(&packet).map_err(damaged)?;
-        self.done += sound.frames() as u64;
         // 32-bit floats hold every detail of 24-bit sound
         sound.copy_to_vec_interleaved(samples);
+
+        let first = self.position;
+        let mut last = first + sound.frames() as u64;
+        if !self.whole {
+            if let Some(end) = self.end.filter(|end| *end < last) {
+                samples.truncate((end - first) as usize * self.channels);
+                last = end;
+            }
+            let before = self.start.saturating_sub(first) as usize * self.channels;
+            samples.drain(..before.min(samples.len()));
+        }
+        self.position = last;
         Ok(true)
     }
 
     /// Without this, a damaged FLAC would become an MP3 with a gap that no one is told about.
     fn check(&mut self) -> Result<()> {
-        if self.done == 0 {
+        if self.position <= self.start {
             return Err("the file has no sound".into());
         }
-        if self.total.is_some_and(|total| total != self.done) {
+        if self.end.is_some_and(|end| end != self.position) {
             return Err("the FLAC is damaged (part of the sound is missing)".into());
         }
         // None if the file has no checksum
-        if self.decoder.finalize().verify_ok == Some(false) {
+        if self.whole && self.decoder.finalize().verify_ok == Some(false) {
             return Err("the FLAC is damaged (the sound doesn't match its checksum)".into());
         }
         Ok(())
@@ -328,8 +415,16 @@ pub mod tests {
         }
     }
 
+    fn whole(flac: &Path) -> Source {
+        Source { flac: flac.to_path_buf(), track: None }
+    }
+
+    fn mp3_path(flac: &Path) -> PathBuf {
+        whole(flac).mp3_path()
+    }
+
     fn run(flac: &Path, kbps: u32) -> Result<()> {
-        convert(flac, kbps, false, &AtomicBool::new(false), |_| {})
+        convert(&whole(flac), kbps, false, &AtomicBool::new(false), |_| {})
     }
 
     // sample rate, channels and bitrate
@@ -343,7 +438,7 @@ pub mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    fn samples(path: &Path) -> Vec<f32> {
+    pub fn samples(path: &Path) -> Vec<f32> {
         let output = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(path)
@@ -442,6 +537,41 @@ pub mod tests {
     }
 
     #[test]
+    fn tracks_are_cut_at_the_exact_sample() {
+        let folder = TestFolder::new("cuts");
+        // noise, because a cut in the wrong place of a tone can look right
+        let noise = "anoisesrc=color=pink:duration=20:sample_rate=96000:amplitude=0.4:seed=1";
+        for (rate, depth, block) in
+            [("44100", "s16", "4096"), ("44100", "s16", "1152"), ("96000", "s32", "4608"), ("48000", "s16", "4096")]
+        {
+            let flac = folder.0.join(format!("{rate}-{block}.flac"));
+            let made = Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", noise, "-ac", "2", "-ar", rate])
+                .args(["-sample_fmt", depth, "-frame_size", block])
+                .arg(&flac)
+                .status();
+            assert!(made.unwrap().success());
+
+            let before = samples(&flac);
+            let starts = [33, 34, 517, 801, 1499];
+            let mut joined = Vec::new();
+            for index in 0..starts.len() {
+                let mut sound = Flac::open(&flac).unwrap();
+                let rate = u64::from(sound.rate);
+                let end = starts.get(index + 1).map(|start| start * rate / 75);
+                sound.select(starts[index] * rate / 75, end).unwrap();
+                let mut part = Vec::new();
+                while sound.read(&mut part).unwrap() {
+                    joined.extend_from_slice(&part);
+                }
+                sound.check().unwrap();
+            }
+            let first = 33 * rate.parse::<usize>().unwrap() / 75 * 2;
+            assert!(joined == before[first..], "{rate} {block}");
+        }
+    }
+
+    #[test]
     fn a_failure_leaves_no_file_behind() {
         let folder = TestFolder::new("failures");
         let good = std::fs::read(folder.tone("good.flac", 3.0, &[])).unwrap();
@@ -468,7 +598,7 @@ pub mod tests {
             assert!(error.to_string().contains(reason), "{name}: {error}");
         }
         let stop = AtomicBool::new(true);
-        let error = convert(&folder.0.join("good.flac"), 320, false, &stop, |_| {}).unwrap_err();
+        let error = convert(&whole(&folder.0.join("good.flac")), 320, false, &stop, |_| {}).unwrap_err();
         assert!(error.is::<Stopped>());
         assert_eq!(folder.files(), before);
     }
@@ -483,7 +613,7 @@ pub mod tests {
         assert_eq!(std::fs::read(&mp3).unwrap(), b"mine");
         assert_eq!(folder.files(), ["a.flac", "a.mp3"]);
 
-        convert(&flac, 320, true, &AtomicBool::new(false), |_| {}).unwrap();
+        convert(&whole(&flac), 320, true, &AtomicBool::new(false), |_| {}).unwrap();
         assert_eq!(samples(&mp3).len(), 2 * 44_100);
     }
 }
