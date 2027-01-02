@@ -19,7 +19,7 @@ pub struct Job {
 
 #[derive(Debug)]
 pub enum FileEvent {
-    /// Looking for damage in the FLAC of a whole album.
+    /// Looking for damage in the file of a whole album.
     Checking,
     /// The finished part, from 0 to 1.
     Progress(f32),
@@ -40,7 +40,7 @@ pub fn run(job: &Job, stop: &Stopper, send: impl Fn(usize, FileEvent) + Sync) {
         .files
         .iter()
         .filter(|(_, source)| source.track.is_some())
-        .map(|(_, source)| (&source.flac, OnceLock::new()))
+        .map(|(_, source)| (&source.file, OnceLock::new()))
         .collect();
 
     std::thread::scope(|scope| {
@@ -63,11 +63,11 @@ pub fn run(job: &Job, stop: &Stopper, send: impl Fn(usize, FileEvent) + Sync) {
                     };
                     // a bug that one strange file sets off must not end the others
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        if let Some(check) = checks.get(&source.flac) {
+                        if let Some(check) = checks.get(&source.file) {
                             send(*row, FileEvent::Checking);
                             // the other tracks of this album wait here until the first is done
                             let problem = check.get_or_init(|| {
-                                let error = convert::check(&source.flac, stop).err()?;
+                                let error = convert::check(&source.file, stop).err()?;
                                 (!error.is::<Stopped>()).then(|| error.to_string())
                             });
                             if let Some(problem) = problem {

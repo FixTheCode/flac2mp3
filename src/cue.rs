@@ -1,5 +1,8 @@
 /// reads cue sheets: small text files that say where each track of an album starts, when the whole
-/// album is one FLAC.
+/// album is one file.
+use crate::folders;
+use crate::sound::Sound;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +17,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 // whole path to about 260 characters, so stay well below
 const MAX_NAME_CHARS: usize = 80;
 
-/// The tracks that one FLAC holds.
+/// The tracks that one file holds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Album {
     pub title: String,
@@ -23,7 +26,7 @@ pub struct Album {
     pub genre: String,
     pub disc: String,
     pub discs: String,
-    /// Counts the other FLACs of the same sheet too, such as the other side of an LP.
+    /// Counts the other files of the same sheet too, such as the other side of an LP.
     pub total: usize,
     pub tracks: Vec<Track>,
 }
@@ -54,16 +57,16 @@ impl Track {
 }
 
 // ------------------------------------------
-// Finding the sheet of a FLAC
+// Finding the sheet of a file
 // ------------------------------------------
 
-/// Remembers the sheets of each folder, because a folder can hold many FLACs.
+/// Remembers the sheets of each folder, because a folder can hold many files.
 #[derive(Default)]
 pub struct Sheets(HashMap<PathBuf, Folder>);
 
 #[derive(Default)]
 struct Folder {
-    flacs: usize,
+    inputs: usize,
     sheets: Vec<(PathBuf, Result<Sheet, String>)>,
     used: bool,
 }
@@ -77,9 +80,9 @@ impl Sheets {
         Self(HashMap::from([(path.to_path_buf(), folder)]))
     }
 
-    /// Returns None if the FLAC has no sheet, or is one track.
-    pub fn album(&mut self, flac: &Path) -> Option<Arc<Album>> {
-        let path = flac.parent()?;
+    /// Returns None if the file has no sheet, or is one track.
+    pub fn album(&mut self, input: &Path) -> Option<Arc<Album>> {
+        let path = input.parent()?;
         let folder = self.0.entry(path.to_path_buf()).or_insert_with(|| Folder::read(path));
 
         let mut problem = None;
@@ -87,15 +90,15 @@ impl Sheets {
             let Ok(sheet) = result else {
                 continue;
             };
-            let only = folder.flacs == 1;
-            let Some(tracks) = sheet.tracks_of(flac, cue, only) else {
+            let only = folder.inputs == 1;
+            let Some(tracks) = sheet.tracks_of(input, cue, only) else {
                 continue;
             };
             // the usual sheet of an album that already is one file for each track
             if tracks.len() < 2 {
                 return None;
             }
-            match check(tracks, flac) {
+            match check(tracks, input) {
                 Ok(()) => {
                     folder.used = true;
                     return Some(Arc::new(Album { tracks: tracks.clone(), ..sheet.album.clone() }));
@@ -124,7 +127,7 @@ impl Sheets {
                     Err(error) => problems.push(format!("{name}: {error}")),
                     Ok(sheet) if sheet.files.iter().any(|(_, tracks)| tracks.len() > 1) => {
                         problems.push(format!(
-                            "{name}: no FLAC has its name, or the name inside it"
+                            "{name}: no FLAC or APE has its name, or the name inside it"
                         ));
                     }
                     Ok(_) => {}
@@ -143,8 +146,8 @@ impl Folder {
             return folder;
         };
         for path in entries.flatten().map(|entry| entry.path()) {
-            if has_extension(&path, "flac") {
-                folder.flacs += 1;
+            if folders::is_sound_name(&path) {
+                folder.inputs += 1;
             } else if has_extension(&path, "cue") {
                 let sheet = read(&path);
                 folder.sheets.push((path, sheet));
@@ -163,19 +166,16 @@ pub fn has_extension(path: &Path, wanted: &str) -> bool {
 }
 
 /// A sheet of another album would cut at the wrong places, so make sure that the times fit.
-fn check(tracks: &[Track], flac: &Path) -> Result<(), String> {
+fn check(tracks: &[Track], input: &Path) -> Result<(), String> {
     if !tracks.is_sorted_by(|a, b| a.start < b.start) {
         return Err("its track times are not in order".to_string());
     }
 
-    let tag = metaflac::Tag::read_from_path(flac).map_err(|error| error.to_string())?;
-    let info = tag.get_streaminfo().ok_or("the FLAC doesn't say how long it is")?;
+    let sound = Sound::open(input).map_err(|error| error.to_string())?;
     let last = tracks.last().map_or(0, |track| track.start);
-    // 0 means that the FLAC doesn't know its length
-    if info.total_samples > 0
-        && last * u64::from(info.sample_rate) / SECTORS_PER_SECOND >= info.total_samples
-    {
-        return Err("its last track starts after the end of the FLAC".to_string());
+    let start = last * u64::from(sound.rate) / SECTORS_PER_SECOND;
+    if sound.total().is_some_and(|total| start >= total) {
+        return Err("its last track starts after the end of the music".to_string());
     }
     Ok(())
 }
@@ -193,13 +193,13 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn tracks_of(&self, flac: &Path, cue: &Path, only_flac: bool) -> Option<&Vec<Track>> {
+    fn tracks_of(&self, input: &Path, cue: &Path, only_file: bool) -> Option<&Vec<Track>> {
         let lower = |name: Option<&std::ffi::OsStr>| {
             name.unwrap_or_default().to_string_lossy().to_lowercase()
         };
-        let stem = lower(flac.file_stem());
+        let stem = lower(input.file_stem());
 
-        // the name inside is often that of the WAV that the FLAC was made of
+        // the name inside is often that of the WAV that the file was made of
         let named = self.files.iter().find(|(name, _)| {
             // the path can come from any system
             let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -209,13 +209,13 @@ impl Sheet {
             return Some(tracks);
         }
 
-        // the FLAC may have been renamed
+        // the file may have been renamed
         let [(_, tracks)] = self.files.as_slice() else {
             return None;
         };
         let cue_stem = lower(cue.file_stem());
-        let same_name = cue_stem == stem || cue_stem == lower(flac.file_name());
-        (same_name || only_flac).then_some(tracks)
+        let same_name = cue_stem == stem || cue_stem == lower(input.file_name());
+        (same_name || only_file).then_some(tracks)
     }
 }
 
@@ -423,10 +423,10 @@ FILE "D:\Rips\Paper Boats.wav" WAVE
     }
 
     #[test]
-    fn a_sheet_belongs_to_the_flac_with_its_name() {
+    fn a_sheet_belongs_to_the_file_with_its_name() {
         let sheet = parse(SHEET).unwrap();
-        let belongs = |flac: &str, cue: &str, only| {
-            sheet.tracks_of(Path::new(flac), Path::new(cue), only).is_some()
+        let belongs = |input: &str, cue: &str, only| {
+            sheet.tracks_of(Path::new(input), Path::new(cue), only).is_some()
         };
         assert!(belongs("paper boats.flac", "x.cue", false));
         assert!(belongs("CD.flac", "cd.cue", false));

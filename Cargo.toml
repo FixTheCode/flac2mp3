@@ -1,12 +1,13 @@
 [package]
 name = "flac-to-mp3"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 # rfd 0.18 needs it
 rust-version = "1.92"
 
 [dependencies]
+ape-decoder = "0.3"
 eframe = "0.32"
 # reads cue sheets, which are often older than UTF-8
 encoding_rs = "0.8"
